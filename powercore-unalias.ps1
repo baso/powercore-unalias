@@ -1,17 +1,23 @@
 <#
 .SYNOPSIS
-    coreutils-unalias - binds PowerShell aliases/functions that shadow Coreutils commands
-    (ls, cat, cp, rm, mkdir, ...) to the exact Coreutils executables.
+    powercore-unalias - binds PowerShell aliases/functions that shadow real executables
+    to those exact executables.
 
 .DESCRIPTION
     - Windows PowerShell 5.1 and PowerShell 7+.
+    - Packs of shadowed commands:
+        Coreutils : ls, cat, cp, rm, mkdir, ... -> Microsoft Coreutils for Windows
+        Network   : curl, wget (Windows PowerShell 5.1 only) -> curl.exe / wget.exe found in PATH
     - Startup check: if Coreutils for Windows is not installed, offers to install it
-      (winget install --id Microsoft.Coreutils).
+      (winget install --id Microsoft.Coreutils). The Network pack works without it.
     - Edits the profile of the shell it is launched from; optionally the other shell's profile.
-    - Writes one marked line per command ("# coreutils-unalias"):
-          if (Test-Path '<coreutils>\bin\ls.exe') { Remove-Item Alias:ls ...; Set-Alias ls '<coreutils>\bin\ls.exe' }
-      The alias is bound to the exact exe: no dependency on PATH order or on PATH at all,
-      and the line is a no-op if the exe is missing (the PowerShell alias stays in place).
+    - Writes one block, between "# >>> powercore-unalias >>>" and "# <<< powercore-unalias <<<":
+      a table folder -> command names, and a loop that removes each alias/function and binds the
+      name to the exact <folder>\<name>.exe. No dependency on PATH order or on PATH at all;
+      a missing exe is skipped (the PowerShell alias stays in place). In Windows PowerShell 5.1
+      the block also sets $OutputEncoding to UTF-8, so text piped to native programs is not
+      reduced to ASCII.
+    - The block is read back by parsing it (never by running it): hand edits to the table survive.
     - The rest of the profile is untouched. Encoding and line endings are preserved.
       A backup is written before every change (last 3 kept).
     - Shadowed commands are detected in a clean child shell (-NoProfile), so the list
@@ -19,20 +25,36 @@
     - No administrator rights required (the Coreutils installer itself asks for UAC).
 
 .EXAMPLE
-    .\coreutils-unalias.ps1
-
-.EXAMPLE
-    irm <url-of-this-file> | iex
+    irm https://raw.githubusercontent.com/baso/powercore-unalias/main/powercore-unalias.ps1 | iex
 #>
 param([switch]$NoGui)
 
-$script:CuMarker = '# coreutils-unalias'
-# Lines written by this tool. Group 1 = guard path (optional), 2 = Alias|Function, 3 = name.
-$script:CuLineRx = New-Object System.Text.RegularExpressions.Regex('^\s*(?:if\s*\(Test-Path\s+-LiteralPath\s+''([^'']*)''\)\s*\{\s*)?Remove-Item\s+(Alias|Function):([A-Za-z0-9_\-]+)\s[^#]*#\s*coreutils-unalias\s*$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-# Legacy PATH lines from an earlier version: recognised only so that they get cleaned up.
-$script:CuPathRx = New-Object System.Text.RegularExpressions.Regex('^\s*if\s*\(Test-Path\s+-LiteralPath\s+''([^'']*)''\)\s*\{\s*\$env:PATH\s*=[^#]*#\s*coreutils-unalias\s*$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$script:CuName = 'powercore-unalias'
+$script:CuBegin = '# >>> powercore-unalias >>>'
+$script:CuEnd = '# <<< powercore-unalias <<<'
 $script:CuNameRe = '^[A-Za-z0-9_\-]+$'
 $script:CuState = @{}
+
+# Packs, in display order. Coreutils names come from the installed Coreutils (see Get-CuCoreutils);
+# the other packs have a fixed name list and bind to the <name>.exe found in PATH.
+$script:CuPacks = @(
+    [pscustomobject]@{ Id = 'Coreutils'; Desc = 'Microsoft Coreutils for Windows'; Names = @() },
+    [pscustomobject]@{ Id = 'Network'; Desc = 'aliases of Invoke-WebRequest, Windows PowerShell 5.1 only'; Names = @('curl', 'wget') }
+)
+
+function Get-CuPack {
+    # Pack id of a command name. Anything not listed in a fixed pack belongs to Coreutils.
+    param([string]$Name)
+    foreach ($p in $script:CuPacks) { if (@($p.Names) -contains $Name) { return $p.Id } }
+    return 'Coreutils'
+}
+
+function Get-CuPackNames {
+    # Names of all fixed (non-Coreutils) packs.
+    $n = @()
+    foreach ($p in $script:CuPacks) { $n += @($p.Names) }
+    return $n
+}
 
 # =====================================================================
 #  PROFILE: read, build new text, write safely
@@ -95,62 +117,139 @@ function Read-CuProfile {
 }
 
 function ConvertTo-CuQuoted {
+    # Single-quoted PowerShell string literal.
     param([string]$Value)
-    if ($Value -match "['#`r`n]") { throw ('unsupported path (contains quote, # or newline): ' + $Value) }
-    return ("'" + $Value + "'")
+    if ($Value -match "[`r`n]") { throw ('unsupported path (contains a newline): ' + $Value) }
+    return ("'" + $Value.Replace("'", "''") + "'")
+}
+
+function Split-CuLines {
+    # Lines with their line endings, so that joining them gives back the exact text.
+    param([string]$Text)
+    if ($Text -eq '') { return @() }
+    return @([regex]::Split($Text, '(?<=\n)') | Where-Object { $_ -ne '' })
+}
+
+function Find-CuBlock {
+    # Locates the block in the profile lines. Returns $null if there is none.
+    # Throws if the markers are not exactly one begin followed by one end.
+    param([string[]]$Lines)
+    $begin = @(); $end = @()
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $t = $Lines[$i].Trim()
+        if ($t -ieq $script:CuBegin) { $begin += $i }
+        elseif ($t -ieq $script:CuEnd) { $end += $i }
+    }
+    if ($begin.Count -eq 0 -and $end.Count -eq 0) { return $null }
+    if ($begin.Count -ne 1 -or $end.Count -ne 1 -or $begin[0] -gt $end[0]) {
+        throw ('the ' + $script:CuName + ' block in the profile is damaged (markers missing, repeated or out of order): fix it by hand')
+    }
+    return [pscustomobject]@{ First = $begin[0]; Last = $end[0] }
 }
 
 function Get-CuMarked {
-    # Lines written by this tool. Kind: Alias | Function | Path (legacy). Exe: path used in the guard.
+    # Commands listed in the block: Name, Exe (<folder>\<name>.exe). The block is parsed, not run:
+    # every string key of the table is a folder, every string in its value is a command name.
     param([string]$Text)
+    $lines = Split-CuLines $Text
+    $b = Find-CuBlock $lines
+    if (-not $b) { return @() }
+    $body = ''
+    if ($b.Last -gt $b.First + 1) { $body = ($lines[($b.First + 1)..($b.Last - 1)]) -join '' }
+    $tok = $null; $err = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($body, [ref]$tok, [ref]$err)
     $res = New-Object System.Collections.ArrayList
-    foreach ($l in [regex]::Split($Text, '(?<=\n)')) {
-        $line = $l.TrimEnd("`r", "`n")
-        $m = $script:CuLineRx.Match($line)
-        if ($m.Success) {
-            $kind = 'Alias'
-            if ($m.Groups[2].Value -ieq 'Function') { $kind = 'Function' }
-            [void]$res.Add([pscustomobject]@{ Kind = $kind; Name = $m.Groups[3].Value; Exe = $m.Groups[1].Value })
-            continue
+    $tables = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)
+    foreach ($ht in $tables) {
+        foreach ($pair in $ht.KeyValuePairs) {
+            if ($pair.Item1 -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+            $dir = [string]$pair.Item1.Value
+            $strings = $pair.Item2.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)
+            foreach ($s in $strings) {
+                $name = [string]$s.Value
+                if ($name -notmatch $script:CuNameRe) { continue }
+                [void]$res.Add([pscustomobject]@{ Kind = 'Alias'; Name = $name; Exe = (Join-Path $dir ($name + '.exe')) })
+            }
         }
-        $pm = $script:CuPathRx.Match($line)
-        if ($pm.Success) { [void]$res.Add([pscustomobject]@{ Kind = 'Path'; Name = ''; Exe = $pm.Groups[1].Value }) }
     }
     return $res.ToArray()
 }
 
+function New-CuBlock {
+    # Block lines (without line endings) for the selected commands. Selected items need Name, Exe;
+    # Exe must be <folder>\<Name>.exe. Commands are grouped by folder, in pack order.
+    param($Selected)
+    $order = @{}
+    for ($i = 0; $i -lt $script:CuPacks.Count; $i++) { $order[$script:CuPacks[$i].Id] = $i }
+    $groups = [ordered]@{}
+    $sorted = @($Selected | Sort-Object @{ Expression = { $order[(Get-CuPack $_.Name)] } }, @{ Expression = { $_.Name } })
+    foreach ($s in $sorted) {
+        if ($s.Name -notmatch $script:CuNameRe -or -not $s.Exe) { continue }
+        if ([System.IO.Path]::GetFileName($s.Exe) -ine ($s.Name + '.exe')) { continue }
+        $dir = Split-Path -Parent $s.Exe
+        if (-not $groups.Contains($dir)) { $groups[$dir] = New-Object System.Collections.ArrayList }
+        if (-not ($groups[$dir] -contains $s.Name)) { [void]$groups[$dir].Add($s.Name) }
+    }
+    if ($groups.Count -eq 0) { return @() }
+
+    $width = 0
+    foreach ($k in $groups.Keys) { $q = ConvertTo-CuQuoted $k; if ($q.Length -gt $width) { $width = $q.Length } }
+    $l = New-Object System.Collections.ArrayList
+    [void]$l.Add($script:CuBegin)
+    [void]$l.Add('# Written by powercore-unalias. The table can be edited by hand; the rest is rewritten on every Apply.')
+    [void]$l.Add('$__pcu = [ordered]@{')
+    foreach ($k in $groups.Keys) {
+        $names = (@($groups[$k]) | ForEach-Object { "'" + $_ + "'" }) -join ', '
+        [void]$l.Add('    ' + (ConvertTo-CuQuoted $k).PadRight($width) + ' = ' + $names)
+    }
+    [void]$l.Add('}')
+    [void]$l.Add('foreach ($__pcuDir in $__pcu.Keys) {')
+    [void]$l.Add('    foreach ($__pcuName in $__pcu[$__pcuDir]) {')
+    [void]$l.Add('        $__pcuExe = Join-Path $__pcuDir "$__pcuName.exe"')
+    [void]$l.Add('        if (Test-Path -LiteralPath $__pcuExe) {')
+    [void]$l.Add('            Remove-Item "Alias:$__pcuName", "Function:$__pcuName" -Force -ErrorAction SilentlyContinue')
+    [void]$l.Add('            Set-Alias -Name $__pcuName -Value $__pcuExe')
+    [void]$l.Add('        }')
+    [void]$l.Add('    }')
+    [void]$l.Add('}')
+    [void]$l.Add('# Windows PowerShell 5.1 sends piped text to native programs as ASCII: use UTF-8 instead.')
+    [void]$l.Add('if ($PSVersionTable.PSEdition -eq ''Desktop'') { $OutputEncoding = New-Object System.Text.UTF8Encoding($false) }')
+    [void]$l.Add('Remove-Variable __pcu, __pcuDir, __pcuName, __pcuExe -ErrorAction SilentlyContinue')
+    [void]$l.Add($script:CuEnd)
+    return $l.ToArray()
+}
+
 function Build-CuText {
-    # Replaces the marked lines in place (or appends them at the end if there are none).
-    # Everything else in the file stays byte-identical. Selected items need Kind, Name, Exe.
+    # Replaces the block in place, appends it at the end if there is none, or removes it if
+    # nothing is selected. Everything else in the file stays byte-identical.
     param([string]$Text, $Selected, [string]$Eol)
-    $newLines = New-Object System.Collections.ArrayList
-    foreach ($s in @($Selected)) {
-        if ($s.Name -notmatch $script:CuNameRe) { continue }
-        if (-not $s.Exe) { continue }
-        $kind = 'Alias'
-        if ($s.Kind -eq 'Function') { $kind = 'Function' }
-        $q = ConvertTo-CuQuoted $s.Exe
-        $line = 'if (Test-Path -LiteralPath ' + $q + ') { Remove-Item ' + $kind + ':' + $s.Name + ' -Force -ErrorAction SilentlyContinue; Set-Alias -Name ' + $s.Name + ' -Value ' + $q + ' -ErrorAction SilentlyContinue } ' + $script:CuMarker
-        [void]$newLines.Add($line + $Eol)
-    }
+    $lines = @(Split-CuLines $Text)
+    $b = Find-CuBlock $lines
+    $block = @(New-CuBlock $Selected | ForEach-Object { $_ + $Eol })
+
     $out = New-Object System.Collections.ArrayList
-    $inserted = $false
-    foreach ($l in [regex]::Split($Text, '(?<=\n)')) {
-        $t = $l.TrimEnd("`r", "`n")
-        if ($script:CuLineRx.IsMatch($t) -or $script:CuPathRx.IsMatch($t)) {
-            if (-not $inserted) { foreach ($n in $newLines) { [void]$out.Add($n) }; $inserted = $true }
-            continue
+    if ($b) {
+        $stop = $b.First
+        # Without a block, also drop the blank line that separated it from the rest.
+        if ($block.Count -eq 0 -and $stop -gt 0 -and $lines[$stop - 1].Trim() -eq '') { $stop-- }
+        for ($i = 0; $i -lt $stop; $i++) { [void]$out.Add($lines[$i]) }
+        foreach ($n in $block) { [void]$out.Add($n) }
+        for ($i = $b.Last + 1; $i -lt $lines.Count; $i++) { [void]$out.Add($lines[$i]) }
+        if ($block.Count -gt 0 -and $b.Last -eq $lines.Count - 1 -and -not $lines[$b.Last].EndsWith("`n")) {
+            # The end marker was the last line without a line ending: keep it that way.
+            $out[$out.Count - 1] = ([string]$out[$out.Count - 1]).TrimEnd("`r", "`n")
         }
-        [void]$out.Add($l)
+        return (($out.ToArray()) -join '')
     }
-    if (-not $inserted -and $newLines.Count -gt 0) {
-        if ($out.Count -gt 0) {
-            $li = $out.Count - 1
-            $last = [string]$out[$li]
-            if ($last.Length -gt 0 -and -not $last.EndsWith("`n")) { $out[$li] = $last + $Eol }
-        }
-        foreach ($n in $newLines) { [void]$out.Add($n) }
+    if ($block.Count -eq 0) { return $Text }
+    foreach ($x in $lines) { [void]$out.Add($x) }
+    if ($out.Count -gt 0) {
+        $li = $out.Count - 1
+        $last = [string]$out[$li]
+        if (-not $last.EndsWith("`n")) { $out[$li] = $last + $Eol; $last = $last + $Eol }
+        if ($last.Trim() -ne '') { [void]$out.Add($Eol) }
     }
+    foreach ($n in $block) { [void]$out.Add($n) }
     return (($out.ToArray()) -join '')
 }
 
@@ -177,13 +276,16 @@ function Save-CuProfile {
 
     $bak = ''
     if ($Info.Exists) {
-        $bak = $Info.Path + '.coreutils-unalias_' + (Get-Date).ToString('yyyyMMdd_HHmmss') + '.bak'
+        $bak = $Info.Path + '.powercore-unalias_' + (Get-Date).ToString('yyyyMMdd_HHmmss') + '.bak'
         Copy-Item -LiteralPath $Info.Path -Destination $bak -Force
-        $old = @(Get-ChildItem -LiteralPath $dir -Filter ($leaf + '.coreutils-unalias_*.bak') -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 3)
+        # Keep the last 3.
+        $baks = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like ($leaf + '.powercore-unalias_*.bak') })
+        # Sort by the timestamp in the name: Copy-Item keeps the profile's LastWriteTime on the copy.
+        $old = @($baks | Sort-Object { $_.Name.Substring($_.Name.Length - 19, 15) } -Descending | Select-Object -Skip 3)
         foreach ($o in $old) { Remove-Item -LiteralPath $o.FullName -Force -ErrorAction SilentlyContinue }
     }
 
-    $tmp = $Info.Path + '.coreutils-unalias.tmp'
+    $tmp = $Info.Path + '.powercore-unalias.tmp'
     [System.IO.File]::WriteAllBytes($tmp, $all)
     try {
         if ($Info.Exists) { [System.IO.File]::Replace($tmp, $Info.Path, $null) }
@@ -447,7 +549,7 @@ function Confirm-CuCoreutils {
     "checked: coreutils-manager in PATH, %ProgramFiles%\coreutils\bin, uninstall registry`n`n" +
     "Install now?"
     $note = "Install: UAC prompt (the installer needs administrator rights).`n" +
-    "Continue without: only existing profile lines can be removed."
+    "Continue without: the Network pack still works; Coreutils lines can only be removed."
     $labels = @{ Yes = 'Install'; No = 'Continue without'; Cancel = 'Exit' }
     $answer = Show-CuMessage $text 'YesNoCancel' 'Warning' 'winget install --id Microsoft.Coreutils --exact --source winget' $note $labels
     if ($answer -eq 'Cancel') { return $null }
@@ -461,7 +563,7 @@ function Confirm-CuCoreutils {
     $code = Install-CuCoreutils $w
     $Cu2 = Get-CuCoreutils
     if (-not $Cu2.Installed) {
-        [void](Show-CuMessage ("winget exit code 0x{0:X8}.`nCoreutils still not detected.`nIf the UAC prompt was cancelled, run coreutils-unalias again." -f $code) 'OK' 'Error')
+        [void](Show-CuMessage ("winget exit code 0x{0:X8}.`nCoreutils still not detected.`nIf the UAC prompt was cancelled, run powercore-unalias again." -f $code) 'OK' 'Error')
         return $null
     }
     $Cu2 | Add-Member -NotePropertyName JustInstalled -NotePropertyValue $true -Force
@@ -569,8 +671,17 @@ function Get-CuEffectivePolicy {
     return 'Restricted'
 }
 
+function Find-CuApp {
+    # Full path of <Name>.exe as PATH resolves it (what would run without the alias), or ''.
+    param([string]$Name)
+    $c = Get-Command -Name ($Name + '.exe') -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($c) { return [string]$c.Source }
+    return ''
+}
+
 function Get-CuRows {
     # Merges the default shadows of the shells with the lines already in the profile.
+    # Rows are ordered by pack (as in $CuPacks), then by name.
     param($Conflicts, $Marked, [string]$BinDir = '')
     $rows = @{}
     foreach ($k in $Conflicts.Keys) {
@@ -578,15 +689,19 @@ function Get-CuRows {
         $rows[$k] = @{ Name = $k; Kind = $c.Kind; Target = $c.Target; InProfile = $false; Locked = $c.Locked; ProfExe = '' }
     }
     foreach ($m in @($Marked)) {
-        if ($m.Kind -eq 'Path') { continue }
         if ($rows.ContainsKey($m.Name)) { $rows[$m.Name].InProfile = $true; $rows[$m.Name].ProfExe = $m.Exe }
         else { $rows[$m.Name] = @{ Name = $m.Name; Kind = $m.Kind; Target = '-'; InProfile = $true; Locked = $false; ProfExe = $m.Exe } }
     }
+    $order = @{}
+    for ($i = 0; $i -lt $script:CuPacks.Count; $i++) { $order[$script:CuPacks[$i].Id] = $i }
     $list = New-Object System.Collections.ArrayList
-    foreach ($n in @($rows.Keys | Sort-Object)) {
+    foreach ($n in @($rows.Keys | Sort-Object @{ Expression = { $order[(Get-CuPack $_)] } }, @{ Expression = { $_ } })) {
         $r = $rows[$n]
+        $pack = Get-CuPack $n
         $exe = ''
-        if ($BinDir) { $exe = Join-Path $BinDir ($n + '.exe') } elseif ($r.ProfExe) { $exe = $r.ProfExe }
+        if ($pack -ne 'Coreutils') { $exe = Find-CuApp $n }
+        elseif ($BinDir) { $exe = Join-Path $BinDir ($n + '.exe') }
+        if (-not $exe -and $r.ProfExe) { $exe = $r.ProfExe }
         $exeOk = ($exe -ne '' -and (Test-Path -LiteralPath $exe))
         $blocked = ((-not $r.InProfile) -and ($r.Locked -or -not $exeOk))
         $target = $r.Target
@@ -596,7 +711,7 @@ function Get-CuRows {
         elseif ($blocked) { $status = 'Blocked: exe not found'; $level = 'Muted' }
         else { $status = 'Not applied'; $level = 'Warn' }
         [void]$list.Add([pscustomobject]@{
-                Name = $n; Kind = $r.Kind; Target = $target; InProfile = $r.InProfile
+                Name = $n; Pack = $pack; Kind = $r.Kind; Target = $target; InProfile = $r.InProfile
                 Blocked = $blocked; Exe = $exe; Status = $status; Level = $level
             })
     }
@@ -657,7 +772,7 @@ function Get-CuDialogXaml {
     $x = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="coreutils-unalias" SizeToContent="WidthAndHeight" MinWidth="440" MaxWidth="580"
+        Title="powercore-unalias" SizeToContent="WidthAndHeight" MinWidth="440" MaxWidth="580"
         WindowStartupLocation="CenterScreen" ResizeMode="NoResize" Topmost="True"
         Background="@@Bg@@" Foreground="@@Fg@@" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Window.Resources>
@@ -692,7 +807,7 @@ function Get-CuXaml {
     $x = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="coreutils-unalias" Width="820" SizeToContent="Height" MinWidth="680" MinHeight="360"
+        Title="powercore-unalias" Width="820" SizeToContent="Height" MinWidth="680" MinHeight="360"
         WindowStartupLocation="CenterScreen" Background="@@Bg@@" Foreground="@@Fg@@"
         FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Window.Resources>
@@ -718,7 +833,7 @@ function Get-CuXaml {
         <ColumnDefinition Width="Auto"/>
       </Grid.ColumnDefinitions>
       <StackPanel>
-        <TextBlock Text="coreutils-unalias" FontFamily="Consolas" FontSize="20" FontWeight="SemiBold"/>
+        <TextBlock Text="powercore-unalias" FontFamily="Consolas" FontSize="20" FontWeight="SemiBold"/>
         <TextBlock x:Name="SubTitle" Foreground="@@Muted@@" FontFamily="Consolas" FontSize="12" Margin="0,3,12,0" TextWrapping="Wrap"/>
       </StackPanel>
       <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
@@ -834,6 +949,29 @@ function Add-CuRowUi {
     [void]$st.Rows.Add(@{ Item = $Item; Check = $chk })
 }
 
+function Add-CuPackHeader {
+    # Section title in the command list: pack name + short description.
+    param([string]$PackId, [bool]$First)
+    $st = $script:CuState
+    $desc = ''
+    foreach ($p in $script:CuPacks) { if ($p.Id -eq $PackId) { $desc = $p.Desc } }
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $sp.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+    $top = 10
+    if ($First) { $top = 2 }
+    $sp.Margin = New-Object System.Windows.Thickness -ArgumentList 12, $top, 12, 2
+    $a = New-CuText $PackId 'Accent'
+    $a.FontWeight = [System.Windows.FontWeights]::SemiBold
+    [void]$sp.Children.Add($a)
+    if ($desc) {
+        $b = New-CuText $desc 'Muted'
+        $b.FontSize = 12
+        $b.Margin = New-Object System.Windows.Thickness -ArgumentList 10, 0, 0, 0
+        [void]$sp.Children.Add($b)
+    }
+    [void]$st.Ui.RowsPanel.Children.Add($sp)
+}
+
 function New-CuTargetContent {
     param([string]$Label, [string]$Path, [string]$Extra)
     $st = $script:CuState
@@ -897,7 +1035,7 @@ function Update-CuTargets {
         }
         $n = '?'
         try { $n = [string]@(Get-CuMarked (Read-CuProfile $t.Path).Text).Count } catch { }
-        $chk.Content = New-CuTargetContent $t.Label $t.Path ('lines: ' + $n)
+        $chk.Content = New-CuTargetContent $t.Label $t.Path ('commands: ' + $n)
         $chk.IsEnabled = $true
     }
     Update-CuApplyState
@@ -914,9 +1052,13 @@ function Update-CuRows {
     }
     catch { Set-CuStatus ('Cannot read profile: ' + $_.Exception.Message) 'Bad' }
     $items = @(Get-CuRows $st.Conflicts $marked $st.Cu.Bin)
-    foreach ($it in $items) { Add-CuRowUi $it }
+    $lastPack = ''
+    foreach ($it in $items) {
+        if ($it.Pack -ne $lastPack) { Add-CuPackHeader $it.Pack ($lastPack -eq ''); $lastPack = $it.Pack }
+        Add-CuRowUi $it
+    }
     if ($items.Count -eq 0) {
-        $msg = New-CuText 'No Coreutils command is shadowed by a PowerShell alias or function.' 'Muted'
+        $msg = New-CuText 'No command is shadowed by a PowerShell alias or function.' 'Muted'
         $msg.Margin = New-Object System.Windows.Thickness -ArgumentList 12, 10, 12, 10
         [void]$st.Ui.RowsPanel.Children.Add($msg)
     }
@@ -968,7 +1110,7 @@ function Resolve-CuDetection {
     # Collects the clean-shell results and builds the list of DEFAULT shadows,
     # independent of what the profile already removed in this session.
     $st = $script:CuState
-    $names = @($st.Cu.Names)
+    $names = @($st.ProbeNames)
     $cur = Receive-CuProbe $st.PCur
     $oth = Receive-CuProbe $st.POth
 
@@ -979,7 +1121,7 @@ function Resolve-CuDetection {
         foreach ($k in $sess.Keys) { $conf[$k] = $sess[$k] }
         try {
             foreach ($m in @(Get-CuMarked (Read-CuProfile $st.Ctx.Current.Path).Text)) {
-                if ($m.Kind -ne 'Path' -and -not $conf.ContainsKey($m.Name)) {
+                if (-not $conf.ContainsKey($m.Name)) {
                     $conf[$m.Name] = [pscustomobject]@{ Name = $m.Name; Kind = $m.Kind; Target = '-'; Locked = $false }
                 }
             }
@@ -1024,8 +1166,8 @@ function Show-CuGui {
 
     Resolve-CuDetection
 
-    $ui.NoteText1.Text = 'Per command: one profile line (# coreutils-unalias) binding the alias to the exact Coreutils exe. Independent of PATH; no-op if the exe is missing. Backup kept (last 3). Effective in new sessions.'
-    $ui.NoteText2.Text = 'Bound commands run the Coreutils binaries: PowerShell parameters (-Recurse) and object pipelines (ls | Where-Object ...) no longer apply.'
+    $ui.NoteText1.Text = 'One block in the profile (# >>> powercore-unalias >>>) binds each command to the exact exe shown in its tooltip. Independent of PATH; a missing exe is skipped. In Windows PowerShell 5.1 it also makes text piped to programs UTF-8. Backup kept (last 3). Effective in new sessions.'
+    $ui.NoteText2.Text = 'Bound commands run the native binaries: PowerShell parameters (-Recurse) and object pipelines (ls | Where-Object ...) no longer apply.'
 
     Update-CuRows
     Update-CuTargets
@@ -1039,7 +1181,7 @@ function Show-CuGui {
 
     $warn = New-Object System.Collections.ArrayList
     foreach ($w in @($st.Warnings)) { if ($w) { [void]$warn.Add([string]$w) } }
-    if (-not $st.Cu.Installed) { [void]$warn.Add('Coreutils not installed: only existing profile lines can be removed.') }
+    if (-not $st.Cu.Installed) { [void]$warn.Add('Coreutils not installed: Coreutils lines can only be removed from the profile. The Network pack still works.') }
     elseif (-not $st.Cu.Found) { [void]$warn.Add('Coreutils installed but no enabled utilities (see: coreutils-manager status).') }
     foreach ($pp in @(@($st.Ctx.Current.Label.Replace(' (current)', ''), $st.PolicyCur), @($st.Ctx.Other.Label, $st.PolicyOth))) {
         if ($pp[1] -eq 'Restricted' -or $pp[1] -eq 'AllSigned') {
@@ -1072,18 +1214,19 @@ function Show-CuGui {
 # =====================================================================
 
 function Get-CuBannerLines {
-    # 63-column ASCII banner; falls back to a plain title on a narrower console.
+    # 73-column ASCII banner (figlet "small"); falls back to a plain title on a narrower console.
     param([int]$Width = 0)
     $art = @'
-                     _   _ _                       _ _
- __ ___ _ _ ___ _  _| |_(_) |______ _  _ _ _  __ _| (_)__ _ ___
-/ _/ _ \ '_/ -_) || |  _| | (_-<___| || | ' \/ _` | | / _` (_-<
-\__\___/_| \___|\_,_|\__|_|_/__/    \_,_|_||_\__,_|_|_\__,_/__/
+                                                            _ _
+ _ __  _____ __ _____ _ _ __ ___ _ _ ___ ___ _  _ _ _  __ _| (_)__ _ ___
+| '_ \/ _ \ V  V / -_) '_/ _/ _ \ '_/ -_)___| || | ' \/ _` | | / _` (_-<
+| .__/\___/\_/\_/\___|_| \__\___/_| \___|    \_,_|_||_\__,_|_|_\__,_/__/
+|_|
 '@
     $lines = @($art -split "`r?`n" | Where-Object { $_ -ne '' })
     $max = 0
     foreach ($l in $lines) { if ($l.Length -gt $max) { $max = $l.Length } }
-    if ($Width -gt 0 -and $Width -le $max) { return @('coreutils-unalias') }
+    if ($Width -gt 0 -and $Width -le $max) { return @($script:CuName) }
     return $lines
 }
 
@@ -1112,7 +1255,8 @@ function Get-CuExitMessage {
         return (Get-Random -InputObject @(
                 'profile updated. open a new session: ls is now the real ls.',
                 'done. Get-ChildItem was only here for the ride. exit 0',
-                'aliases rebound, cmdlets weep softly. exit 0'))
+                'aliases rebound, cmdlets weep softly. exit 0',
+                'curl is curl again. Invoke-WebRequest takes the day off. exit 0'))
     }
     return (Get-Random -InputObject @(
             'nothing changed. no aliases were harmed. exit 0',
@@ -1125,7 +1269,7 @@ function Write-CuExit {
     $color = 'Gray'
     if ($Changed) { $color = 'Green' }
     Write-Host ''
-    Write-Host ('coreutils-unalias: ' + (Get-CuExitMessage $Changed $Aborted)) -ForegroundColor $color
+    Write-Host ($script:CuName + ': ' + (Get-CuExitMessage $Changed $Aborted)) -ForegroundColor $color
 }
 
 function Test-CuSta {
@@ -1163,7 +1307,7 @@ function Start-CuUnalias {
                 finally { Remove-Item Env:CU_RELAUNCHED -ErrorAction SilentlyContinue }
                 return
             }
-            Write-Host 'coreutils-unalias: an STA session is required. Start PowerShell with:  powershell -STA' -ForegroundColor Yellow
+            Write-Host 'powercore-unalias: an STA session is required. Start PowerShell with:  powershell -STA' -ForegroundColor Yellow
             return
         }
         Write-CuBanner
@@ -1180,17 +1324,18 @@ function Start-CuUnalias {
 
         # 3. Clean-shell checks start now and run while WPF loads.
         Write-CuLog '..' 'probe' 'clean-shell check, loading WPF'
-        $st.PCur = Start-CuProbe $st.Ctx.Current.Exe @($st.Cu.Names)
+        $st.ProbeNames = @(@($st.Cu.Names) + @(Get-CuPackNames) | Sort-Object -Unique)
+        $st.PCur = Start-CuProbe $st.Ctx.Current.Exe $st.ProbeNames
         $st.POth = $null
-        if ($st.Ctx.Other.Available) { $st.POth = Start-CuProbe $st.Ctx.Other.Exe @($st.Cu.Names) }
+        if ($st.Ctx.Other.Available) { $st.POth = Start-CuProbe $st.Ctx.Other.Exe $st.ProbeNames }
         Import-CuWpf
         $st.Theme = Get-CuTheme
         Show-CuGui
         Write-CuExit $st.Changed $false
     }
     catch {
-        Write-Host ('coreutils-unalias: error: ' + $_.Exception.Message) -ForegroundColor Red
-        try { [void][System.Windows.MessageBox]::Show($_.Exception.Message, 'coreutils-unalias', 'OK', 'Error') } catch { }
+        Write-Host ($script:CuName + ': error: ' + $_.Exception.Message) -ForegroundColor Red
+        try { [void][System.Windows.MessageBox]::Show($_.Exception.Message, $script:CuName, 'OK', 'Error') } catch { }
     }
 }
 
