@@ -175,10 +175,34 @@ function Get-CuMarked {
     return $res.ToArray()
 }
 
+function Get-CuMode {
+    # Mode written in the block ($__pcuMode = 'Prompt' | 'Everywhere'), read by parsing it.
+    # '' if there is no block; 'Everywhere' for a block without the line (older blocks bound everywhere).
+    param([string]$Text)
+    $lines = Split-CuLines $Text
+    $b = Find-CuBlock $lines
+    if (-not $b) { return '' }
+    $body = ''
+    if ($b.Last -gt $b.First + 1) { $body = ($lines[($b.First + 1)..($b.Last - 1)]) -join '' }
+    $tok = $null; $err = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($body, [ref]$tok, [ref]$err)
+    $as = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)
+    foreach ($a in $as) {
+        if ($a.Left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
+        if ($a.Left.VariablePath.UserPath -ne '__pcuMode') { continue }
+        $v = $a.Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | Select-Object -First 1
+        if ($v -and [string]$v.Value -ieq 'Prompt') { return 'Prompt' }
+        return 'Everywhere'
+    }
+    return 'Everywhere'
+}
+
 function New-CuBlock {
     # Block lines (without line endings) for the selected commands. Selected items need Name, Exe;
     # Exe must be <folder>\<Name>.exe. Commands are grouped by folder, in pack order.
-    param($Selected)
+    # Mode: 'Prompt' (only what is typed at the prompt gets the programs) or 'Everywhere'.
+    param($Selected, [string]$Mode = 'Prompt')
+    if ($Mode -ne 'Everywhere') { $Mode = 'Prompt' }
     $order = @{}
     for ($i = 0; $i -lt $script:CuPacks.Count; $i++) { $order[$script:CuPacks[$i].Id] = $i }
     $groups = [ordered]@{}
@@ -203,10 +227,24 @@ function New-CuBlock {
         [void]$l.Add('    ' + (ConvertTo-CuQuoted $k).PadRight($width) + ' = ' + $names)
     }
     [void]$l.Add('}')
+    [void]$l.Add('# Prompt: only commands typed at the prompt run the programs; scripts, functions and modules')
+    [void]$l.Add('# keep the PowerShell commands. Everywhere: they run the programs too.')
+    [void]$l.Add('$__pcuMode = ''' + $Mode + '''')
     [void]$l.Add('foreach ($__pcuDir in $__pcu.Keys) {')
     [void]$l.Add('    foreach ($__pcuName in $__pcu[$__pcuDir]) {')
     [void]$l.Add('        $__pcuExe = Join-Path $__pcuDir "$__pcuName.exe"')
-    [void]$l.Add('        if (Test-Path -LiteralPath $__pcuExe) {')
+    [void]$l.Add('        if (-not (Test-Path -LiteralPath $__pcuExe)) { continue }')
+    [void]$l.Add('        if ($__pcuMode -eq ''Prompt'') {')
+    [void]$l.Add('            # A private alias is seen only at the prompt; the rest gets a function that calls the cmdlet.')
+    [void]$l.Add('            $__pcuOld = Get-Alias -Name $__pcuName -ErrorAction SilentlyContinue')
+    [void]$l.Add('            if ($__pcuOld -and $__pcuOld.Definition -ne $__pcuExe) {')
+    [void]$l.Add('                $__pcuCmd = $__pcuOld.Definition')
+    [void]$l.Add('                Set-Item "Function:global:$__pcuName" ([scriptblock]::Create("if (`$MyInvocation.ExpectingInput) { `$input | $__pcuCmd @args } else { $__pcuCmd @args }"))')
+    [void]$l.Add('            }')
+    [void]$l.Add('            Remove-Item "Alias:$__pcuName" -Force -ErrorAction SilentlyContinue')
+    [void]$l.Add('            Set-Alias -Name $__pcuName -Value $__pcuExe -Option Private')
+    [void]$l.Add('        }')
+    [void]$l.Add('        else {')
     [void]$l.Add('            Remove-Item "Alias:$__pcuName", "Function:$__pcuName" -Force -ErrorAction SilentlyContinue')
     [void]$l.Add('            Set-Alias -Name $__pcuName -Value $__pcuExe')
     [void]$l.Add('        }')
@@ -214,7 +252,7 @@ function New-CuBlock {
     [void]$l.Add('}')
     [void]$l.Add('# Windows PowerShell 5.1 sends piped text to native programs as ASCII: use UTF-8 instead.')
     [void]$l.Add('if ($PSVersionTable.PSEdition -eq ''Desktop'') { $OutputEncoding = New-Object System.Text.UTF8Encoding($false) }')
-    [void]$l.Add('Remove-Variable __pcu, __pcuDir, __pcuName, __pcuExe -ErrorAction SilentlyContinue')
+    [void]$l.Add('Remove-Variable __pcu, __pcuMode, __pcuDir, __pcuName, __pcuExe, __pcuOld, __pcuCmd -ErrorAction SilentlyContinue')
     [void]$l.Add($script:CuEnd)
     return $l.ToArray()
 }
@@ -222,10 +260,10 @@ function New-CuBlock {
 function Build-CuText {
     # Replaces the block in place, appends it at the end if there is none, or removes it if
     # nothing is selected. Everything else in the file stays byte-identical.
-    param([string]$Text, $Selected, [string]$Eol)
+    param([string]$Text, $Selected, [string]$Eol, [string]$Mode = 'Prompt')
     $lines = @(Split-CuLines $Text)
     $b = Find-CuBlock $lines
-    $block = @(New-CuBlock $Selected | ForEach-Object { $_ + $Eol })
+    $block = @(New-CuBlock $Selected $Mode | ForEach-Object { $_ + $Eol })
 
     $out = New-Object System.Collections.ArrayList
     if ($b) {
@@ -372,7 +410,7 @@ function Get-CuShells {
         [void]$list.Add(@{
                 Key = $d[0]; Label = $d[1]; Exe = [string]$d[3]; Available = [bool]$d[3]; Reason = $reason; IsCurrent = [bool]$d[4]
                 Path = (Join-Path (Join-Path $docs $d[2]) 'Microsoft.PowerShell_profile.ps1')
-                Probe = $null; Cmds = @{}; Policy = ''; PolicyScope = ''; Access = ''; Pending = 0
+                Probe = $null; Cmds = @{}; Policy = ''; PolicyScope = ''; Access = ''; Pending = 0; Mode = ''; SavedMode = ''; ModeRadios = @()
                 Rows = (New-Object System.Collections.ArrayList); Packs = @{}; Collapsed = @{}; Page = $null; TabButton = $null
             })
     }
@@ -1199,6 +1237,38 @@ function New-CuPolicyBanner {
     return $b
 }
 
+function New-CuModeChoice {
+    # Where the ticked commands run the programs: at the prompt only, or everywhere.
+    param($Sh)
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $sp.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+    $sp.Margin = New-CuThickness 2 0 0 8
+    $lab = New-CuText 'Programs run' 'Muted'
+    $lab.ToolTip = $null
+    [void]$sp.Children.Add($lab)
+    $opts = @(
+        @('Prompt', 'at the prompt only', 'Only commands you type at the prompt run the programs. Scripts, functions and modules keep the PowerShell commands, so scripts written for PowerShell keep working.'),
+        @('Everywhere', 'everywhere', 'Scripts, functions and modules run the programs too. Scripts written for PowerShell that use ls, cat, rm... may break.'))
+    $radios = @()
+    foreach ($o in $opts) {
+        $rb = New-Object System.Windows.Controls.RadioButton
+        $rb.GroupName = 'Mode' + $Sh.Key
+        $rb.Content = $o[1]
+        $rb.Tag = @{ Shell = $Sh; Mode = $o[0] }
+        $rb.ToolTip = $o[2]
+        $rb.Foreground = Get-CuBrush 'Fg'
+        $rb.Margin = New-CuThickness 14 0 0 0
+        $rb.VerticalContentAlignment = [System.Windows.VerticalAlignment]::Center
+        $rb.IsChecked = ($Sh.Mode -eq $o[0])
+        $rb.IsEnabled = (-not $Sh.Access)
+        $rb.Add_Click({ $args[0].Tag.Shell.Mode = $args[0].Tag.Mode; Update-CuApplyState })
+        [void]$sp.Children.Add($rb)
+        $radios += $rb
+    }
+    $Sh.ModeRadios = $radios
+    return $sp
+}
+
 function Build-CuPage {
     # Tab content of one shell: policy banner, profile line, command list, notes.
     param($Sh, [string[]]$Extra)
@@ -1244,7 +1314,12 @@ function Build-CuPage {
     }
 
     $marked = @()
-    try { $marked = @(Get-CuMarked (Read-CuProfile $Sh.Path).Text) }
+    $Sh.SavedMode = ''
+    try {
+        $ptext = (Read-CuProfile $Sh.Path).Text
+        $marked = @(Get-CuMarked $ptext)
+        $Sh.SavedMode = Get-CuMode $ptext
+    }
     catch { $Sh.Access = 'cannot read it: ' + $_.Exception.Message }
     if (-not $Sh.Access) {
         $acc = Test-CuProfileAccess $Sh.Path
@@ -1263,8 +1338,13 @@ function Build-CuPage {
         $pa.Margin = New-CuThickness 12 0 0 0
         [void]$pl.Children.Add($pa)
     }
-    [System.Windows.Controls.Grid]::SetRow($pl, 1)
-    [void]$page.Children.Add($pl)
+    if (-not $Sh.Mode) { $Sh.Mode = $Sh.SavedMode }
+    if (-not $Sh.Mode) { $Sh.Mode = 'Prompt' }
+    $top = New-Object System.Windows.Controls.StackPanel
+    [void]$top.Children.Add($pl)
+    [void]$top.Children.Add((New-CuModeChoice $Sh))
+    [System.Windows.Controls.Grid]::SetRow($top, 1)
+    [void]$page.Children.Add($top)
 
     # Command list.
     $border = New-Object System.Windows.Controls.Border
@@ -1316,7 +1396,7 @@ function Build-CuPage {
     # Notes that apply to every command of this shell.
     $notes = New-Object System.Windows.Controls.StackPanel
     $notes.Margin = New-CuThickness 2 6 0 0
-    [void]$notes.Children.Add((New-CuNote -Warn 'Bound commands are native programs: they return text, not objects (ls | Where-Object Length -gt 1MB stops working) and take their own options (ls -la, not ls -Recurse). In scripts meant for Windows, use the full cmdlet names (Get-ChildItem).'))
+    [void]$notes.Children.Add((New-CuNote -Warn 'Bound commands are native programs: they return text, not objects (ls | Where-Object Length -gt 1MB stops working) and take their own options (ls -la, not ls -Recurse).'))
     if ($Sh.Key -eq 'Desktop') {
         [void]$notes.Children.Add((New-CuNote -Warn ('Windows PowerShell 5.1 drops the double quotes inside the arguments of every native program: echo ''say "hi"'' prints  say hi. PowerShell 7 passes them correctly.')))
     }
@@ -1395,7 +1475,13 @@ function Update-CuApplyState {
     $total = 0
     foreach ($sh in $st.Shells) {
         $n = 0
-        foreach ($r in $sh.Rows) { if (($r.Check.IsChecked -eq $true) -ne [bool]$r.Item.InProfile) { $n++ } }
+        $on = 0
+        foreach ($r in $sh.Rows) {
+            if ($r.Check.IsChecked -eq $true) { $on++ }
+            if (($r.Check.IsChecked -eq $true) -ne [bool]$r.Item.InProfile) { $n++ }
+        }
+        # A different mode is a change only if a block exists and stays.
+        if ($sh.SavedMode -and $on -gt 0 -and $sh.Mode -ne $sh.SavedMode) { $n++ }
         $sh.Pending = $n
         $total += $n
         foreach ($e in $sh.Packs.Values) {
@@ -1557,7 +1643,7 @@ function Invoke-CuApply {
         }
         try {
             $info = Read-CuProfile $sh.Path
-            $new = Build-CuText $info.Text $sel $info.Eol
+            $new = Build-CuText $info.Text $sel $info.Eol $sh.Mode
             $res = Save-CuProfile $info $new
             if ($res.Changed) { $st.Changed = $true }
             if ($res.Backup) { $bak = $res.Backup }

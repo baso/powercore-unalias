@@ -5,14 +5,11 @@
 ```text
 PS> ls -la
 Get-ChildItem: A parameter cannot be found that matches parameter name 'la'.
-
-PS> curl --version                    # Windows PowerShell 5.1
-Invoke-WebRequest: The remote name could not be resolved: '--version'
 ```
 
-This is a small tool for a small niche: people who move between Linux and Windows and want
-`ls -la` to mean the same thing in both. It gives the short names back to the real programs, in
-your PowerShell profile, through a small GUI. That is a trade: PowerShell loses some of its own
+This is a small tool for a small niche: people who move between Linux and Windows and want the
+familiar command names to behave the same in both. It gives those names back to the real programs,
+in your PowerShell profile, through a small GUI. That is a trade: PowerShell loses some of its own
 conveniences on those names. Read [Before you use it](#before-you-use-it) first.
 
 ## Run it
@@ -25,9 +22,13 @@ irm https://raw.githubusercontent.com/baso/powercore-unalias/main/powercore-unal
 
 1. Pick a tab: **Windows PowerShell 5.1** or **PowerShell 7**. Each tab edits that shell's own
    profile, whichever shell you started the tool from.
-2. Tick the commands you want back. Anything missing (Coreutils for Windows, `wget`,
+2. Tick the commands that should be unaliased. Anything missing (Coreutils for Windows, `wget`,
    PowerShell 7) can be installed right from the list with winget.
-3. Click **Apply** and open a new session.
+3. Choose where the programs run:
+   - **at the prompt only** (default): what you type gets the programs, while scripts, functions
+     and modules keep the PowerShell commands;
+   - **everywhere**: scripts, functions and modules get the programs too.
+4. Click **Apply** and open a new session.
 
 To undo, untick and **Apply** again. No administrator rights needed (only the Coreutils installer
 asks for UAC).
@@ -44,41 +45,45 @@ The Coreutils list follows the utilities you have enabled in
 
 ## Before you use it
 
-Once a name points to a native program, it behaves like that program, not like PowerShell:
+Once a name points to a native program, it behaves like that program, not like PowerShell. With
+**at the prompt only** this applies to what you type. With **everywhere** it also applies to
+scripts, functions and modules, including those written by others for PowerShell, which may break.
 
-- **Text, not objects.** `ls | Where-Object Length -gt 1MB` and `ls -Recurse` stop working. The
-  cmdlets are still there, only the short names changed: in scripts meant for Windows, use the full
-  names (`Get-ChildItem`). For the same reason, accented characters can come back garbled when
+- **Your own functions count as functions.** With **at the prompt only**, a helper in your profile
+  such as `function clean { rm -rf build }` still gets `Remove-Item`, which does not know `-rf`.
+  Write `rm.exe` inside it, or choose **everywhere**.
+- **Text instead of objects.** The programs return plain text and take their own options:
+  `Get-Process | sort CPU` and `rm -Recurse` stop working. The cmdlets are still there under their
+  full names (`Sort-Object`, `Remove-Item`). Accented characters can also come back garbled when
   PowerShell reads that text (`$x = cat notes.txt`), unless the console uses UTF-8 (`chcp 65001`).
-- **Coreutils expands wildcards even inside quotes.** PowerShell passes `*`, `?` and `[ ]` to the
-  program as they are, and Coreutils expands them without knowing they were quoted or came from a
-  variable. So `rm 'photo[1].jpg'` deletes `photo1.jpg` instead, if there is one, and `rm '*'`
-  deletes everything.
-- **Windows PowerShell 5.1 is harder on native programs.** It drops the double quotes inside
-  arguments (`echo 'say "hi"'` prints `say hi`), and no setting fixes that. It also sends piped
-  text as ASCII (`'è' | sort` gives `?`): this one the tool fixes in the 5.1 profile.
+- **Wildcards are expanded even inside quotes.** Coreutils expands `*`, `?` and `[ ]` in every
+  argument, quoted or not. So `rm 'photo[1].jpg'` deletes `photo1.jpg` instead, if there is one,
+  and `rm '*'` deletes everything.
+- **Windows PowerShell 5.1 is harder on native programs.** It drops double quotes inside arguments
+  (`echo 'say "hi"'` prints `say hi`), and no setting fixes that. It also sends piped text as ASCII
+  (`'è' | sort` gives `?`): this one the tool fixes in the 5.1 profile.
 - **Execution policy.** With `Restricted` or `AllSigned`, the profile is not loaded at all. The tab
-  of that shell warns you and offers a **Fix** (`Set-ExecutionPolicy RemoteSigned -Scope CurrentUser`).
-
+  of that shell warns you and its **Fix** button runs `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser`
+  in that shell.
 ## Why this project
 
-I was excited about [Coreutils for Windows](https://github.com/microsoft/coreutils)
-(`winget install Microsoft.Coreutils`). I installed it, typed `ls -la`, and got a `Get-ChildItem`
-error: the PowerShell aliases still came first. This project started right there, as
-**coreutils-unalias**.
+I was excited about [Coreutils for Windows](https://github.com/microsoft/coreutils). I installed
+it, typed `ls -la`, and got a `Get-ChildItem` error: the PowerShell aliases still came first. This
+project started right there, as **coreutils-unalias**. Then I noticed the same thing with `curl` in
+Windows PowerShell 5.1, so the tool grew into packs and got a new name.
 
 Coreutils has its own PowerShell integration, and it is a good one: it rewrites what you type at
-the prompt so that the real programs run, and it even keeps quoted wildcards literal. It covers the
-interactive prompt of PowerShell 7.4+, so scripts, functions and Windows PowerShell 5.1 still get
-the aliases. This tool covers those cases, and the two work fine together.
-
-Then I noticed the same thing with `curl` in 5.1, so the tool grew into packs and got a new name.
+the prompt so that the real programs run, and it handles quoting better than an alias can. It covers
+the prompt of PowerShell 7.4+. This tool also covers Windows PowerShell 5.1 and the other packs,
+and, if you want, scripts and functions too. The two work fine together.
 
 ## How it works
 
-PowerShell resolves a name as **alias → function → cmdlet → program**, so the alias `ls` always
-wins over `ls.exe`. The tool writes one block at the end of your profile that removes the alias
-and binds the name to the exact program:
+PowerShell resolves a name as **alias → function → cmdlet → program**, so an alias always wins over
+the program with the same name. The tool writes one block at the end of your profile that binds
+each chosen name to the exact program file, without relying on `PATH`. With **at the prompt only**,
+the binding is a *private* alias: only the prompt sees it, and everything else gets a function that
+calls the original cmdlet.
 
 ```powershell
 # >>> powercore-unalias >>>
@@ -87,10 +92,24 @@ $__pcu = [ordered]@{
     'C:\Program Files\coreutils\bin' = 'cat', 'cp', 'echo', 'ls', 'mkdir', 'mv', 'pwd', 'rm', 'rmdir', 'sleep', 'sort', 'tee'
     'C:\Windows\system32'            = 'curl'
 }
+# Prompt: only commands typed at the prompt run the programs; scripts, functions and modules
+# keep the PowerShell commands. Everywhere: they run the programs too.
+$__pcuMode = 'Prompt'
 foreach ($__pcuDir in $__pcu.Keys) {
     foreach ($__pcuName in $__pcu[$__pcuDir]) {
         $__pcuExe = Join-Path $__pcuDir "$__pcuName.exe"
-        if (Test-Path -LiteralPath $__pcuExe) {
+        if (-not (Test-Path -LiteralPath $__pcuExe)) { continue }
+        if ($__pcuMode -eq 'Prompt') {
+            # A private alias is seen only at the prompt; the rest gets a function that calls the cmdlet.
+            $__pcuOld = Get-Alias -Name $__pcuName -ErrorAction SilentlyContinue
+            if ($__pcuOld -and $__pcuOld.Definition -ne $__pcuExe) {
+                $__pcuCmd = $__pcuOld.Definition
+                Set-Item "Function:global:$__pcuName" ([scriptblock]::Create("if (`$MyInvocation.ExpectingInput) { `$input | $__pcuCmd @args } else { $__pcuCmd @args }"))
+            }
+            Remove-Item "Alias:$__pcuName" -Force -ErrorAction SilentlyContinue
+            Set-Alias -Name $__pcuName -Value $__pcuExe -Option Private
+        }
+        else {
             Remove-Item "Alias:$__pcuName", "Function:$__pcuName" -Force -ErrorAction SilentlyContinue
             Set-Alias -Name $__pcuName -Value $__pcuExe
         }
@@ -98,14 +117,14 @@ foreach ($__pcuDir in $__pcu.Keys) {
 }
 # Windows PowerShell 5.1 sends piped text to native programs as ASCII: use UTF-8 instead.
 if ($PSVersionTable.PSEdition -eq 'Desktop') { $OutputEncoding = New-Object System.Text.UTF8Encoding($false) }
-Remove-Variable __pcu, __pcuDir, __pcuName, __pcuExe -ErrorAction SilentlyContinue
+Remove-Variable __pcu, __pcuMode, __pcuDir, __pcuName, __pcuExe, __pcuOld, __pcuCmd -ErrorAction SilentlyContinue
 # <<< powercore-unalias <<<
 ```
 
-If a program goes away, its line is skipped and the PowerShell alias stays. The rest of the profile
-is left byte-identical, a backup is kept (last 3), and the table can be edited by hand. You can
-also delete the block yourself (`notepad $PROFILE`).
-
+The table at the top and the mode can be edited by hand: the tool reads them back without running
+the block. If you uninstall a program, the block skips its commands and PowerShell's own ones stay
+in place, so nothing breaks. The rest of the profile is left untouched, a backup
+is kept before every change (last 3), and you can always delete the block yourself.
 ## Requirements
 
 - Windows 10/11
