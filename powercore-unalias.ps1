@@ -19,13 +19,13 @@
       reduced to ASCII.
     - The block is read back by parsing it (never by running it): hand edits to the table survive.
     - The rest of the profile is untouched. Encoding and line endings are preserved.
-      A backup is written before every change (last 3 kept).
+      A backup is written before every change: the last 3 are kept, plus the original profile.
     - Shadowed commands are detected in a clean child shell (-NoProfile), so the list
       does not depend on what the profile already changed in the current session.
     - No administrator rights required (the Coreutils installer itself asks for UAC).
 
 .EXAMPLE
-    irm https://raw.githubusercontent.com/baso/powercore-unalias/main/powercore-unalias.ps1 | iex
+    irm https://github.com/baso/powercore-unalias/releases/latest/download/powercore-unalias.ps1 | iex
 #>
 param([switch]$NoGui)
 
@@ -230,17 +230,24 @@ function New-CuBlock {
     [void]$l.Add('# Prompt: only commands typed at the prompt run the programs; scripts, functions and modules')
     [void]$l.Add('# keep the PowerShell commands. Everywhere: they run the programs too.')
     [void]$l.Add('$__pcuMode = ''' + $Mode + '''')
+    [void]$l.Add('# Prompt mode: scripts, functions and modules get a function that runs the original command.')
+    [void]$l.Add('$__pcuProxy = ''begin { $__pcuArgs = $args; $__pcuStep = { & ''''@CMD@'''' @__pcuArgs }.GetSteppablePipeline($MyInvocation.CommandOrigin); $__pcuStep.Begin($MyInvocation.ExpectingInput) } process { if ($MyInvocation.ExpectingInput) { $__pcuStep.Process($_) } } end { $__pcuStep.End() }''')
     [void]$l.Add('foreach ($__pcuDir in $__pcu.Keys) {')
     [void]$l.Add('    foreach ($__pcuName in $__pcu[$__pcuDir]) {')
     [void]$l.Add('        $__pcuExe = Join-Path $__pcuDir "$__pcuName.exe"')
     [void]$l.Add('        if (-not (Test-Path -LiteralPath $__pcuExe)) { continue }')
+    [void]$l.Add('        $__pcuOld = Get-Alias -Name $__pcuName -ErrorAction SilentlyContinue')
+    [void]$l.Add('        if ($__pcuOld -and $__pcuOld.Definition -eq $__pcuExe) { $__pcuOld = $null }')
+    [void]$l.Add('        $__pcuFn = Get-Item "Function:$__pcuName" -ErrorAction SilentlyContinue')
+    [void]$l.Add('        # Aliases of this name (md -> mkdir) keep the PowerShell command.')
+    [void]$l.Add('        foreach ($__pcuAl in @(Get-Alias | Where-Object { $_.Definition -eq $__pcuName })) {')
+    [void]$l.Add('            Remove-Item "Alias:$($__pcuAl.Name)" -Force -ErrorAction SilentlyContinue')
+    [void]$l.Add('            if ($__pcuOld) { Set-Alias -Name $__pcuAl.Name -Value $__pcuOld.Definition -Scope Global }')
+    [void]$l.Add('            elseif ($__pcuFn) { Set-Item "Function:global:$($__pcuAl.Name)" $__pcuFn.ScriptBlock }')
+    [void]$l.Add('        }')
     [void]$l.Add('        if ($__pcuMode -eq ''Prompt'') {')
-    [void]$l.Add('            # A private alias is seen only at the prompt; the rest gets a function that calls the cmdlet.')
-    [void]$l.Add('            $__pcuOld = Get-Alias -Name $__pcuName -ErrorAction SilentlyContinue')
-    [void]$l.Add('            if ($__pcuOld -and $__pcuOld.Definition -ne $__pcuExe) {')
-    [void]$l.Add('                $__pcuCmd = $__pcuOld.Definition')
-    [void]$l.Add('                Set-Item "Function:global:$__pcuName" ([scriptblock]::Create("if (`$MyInvocation.ExpectingInput) { `$input | $__pcuCmd @args } else { $__pcuCmd @args }"))')
-    [void]$l.Add('            }')
+    [void]$l.Add('            if ($__pcuOld) { Set-Item "Function:global:$__pcuName" ([scriptblock]::Create($__pcuProxy.Replace(''@CMD@'', $__pcuOld.Definition.Replace("''", "''''")))) }')
+    [void]$l.Add('            # A private alias is seen only at the prompt.')
     [void]$l.Add('            Remove-Item "Alias:$__pcuName" -Force -ErrorAction SilentlyContinue')
     [void]$l.Add('            Set-Alias -Name $__pcuName -Value $__pcuExe -Option Private')
     [void]$l.Add('        }')
@@ -252,7 +259,7 @@ function New-CuBlock {
     [void]$l.Add('}')
     [void]$l.Add('# Windows PowerShell 5.1 sends piped text to native programs as ASCII: use UTF-8 instead.')
     [void]$l.Add('if ($PSVersionTable.PSEdition -eq ''Desktop'') { $OutputEncoding = New-Object System.Text.UTF8Encoding($false) }')
-    [void]$l.Add('Remove-Variable __pcu, __pcuMode, __pcuDir, __pcuName, __pcuExe, __pcuOld, __pcuCmd -ErrorAction SilentlyContinue')
+    [void]$l.Add('Remove-Variable __pcu, __pcuMode, __pcuProxy, __pcuDir, __pcuName, __pcuExe, __pcuOld, __pcuFn, __pcuAl -ErrorAction SilentlyContinue')
     [void]$l.Add($script:CuEnd)
     return $l.ToArray()
 }
@@ -314,10 +321,13 @@ function Save-CuProfile {
 
     $bak = ''
     if ($Info.Exists) {
+        # The profile as it was before the first change is kept for good.
+        $orig = $Info.Path + '.powercore-unalias_original.bak'
+        if (-not (Test-Path -LiteralPath $orig)) { Copy-Item -LiteralPath $Info.Path -Destination $orig }
         $bak = $Info.Path + '.powercore-unalias_' + (Get-Date).ToString('yyyyMMdd_HHmmss') + '.bak'
         Copy-Item -LiteralPath $Info.Path -Destination $bak -Force
         # Keep the last 3.
-        $baks = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like ($leaf + '.powercore-unalias_*.bak') })
+        $baks = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like ($leaf + '.powercore-unalias_*.bak') -and $_.Name -ne (Split-Path -Leaf $orig) })
         # Sort by the timestamp in the name: Copy-Item keeps the profile's LastWriteTime on the copy.
         $old = @($baks | Sort-Object { $_.Name.Substring($_.Name.Length - 19, 15) } -Descending | Select-Object -Skip 3)
         foreach ($o in $old) { Remove-Item -LiteralPath $o.FullName -Force -ErrorAction SilentlyContinue }
@@ -326,7 +336,8 @@ function Save-CuProfile {
     $tmp = $Info.Path + '.powercore-unalias.tmp'
     [System.IO.File]::WriteAllBytes($tmp, $all)
     try {
-        if ($Info.Exists) { [System.IO.File]::Replace($tmp, $Info.Path, $null) }
+        # [NullString]::Value: a plain $null would reach .NET as '' and make Replace throw.
+        if ($Info.Exists) { [System.IO.File]::Replace($tmp, $Info.Path, [NullString]::Value) }
         else { [System.IO.File]::Move($tmp, $Info.Path) }
     }
     catch {
@@ -1713,7 +1724,7 @@ function Show-CuGui {
         $sh.TabButton = $b
         if ($sh.IsCurrent) { $st.Tab = $sh.Key }
     }
-    $ui.NoteText.Text = 'Each tab edits the profile of its shell: one block (# >>> powercore-unalias >>>) binds the ticked commands to the exact exe shown in their tooltip. A backup is kept (last 3). Changes apply to new sessions.'
+    $ui.NoteText.Text = 'Each tab edits the profile of its shell: one block (# >>> powercore-unalias >>>) binds the ticked commands to the exact exe shown in their tooltip. Backups: the original profile and the last 3. Changes apply to new sessions.'
 
     Build-CuPages
     Update-CuHeader

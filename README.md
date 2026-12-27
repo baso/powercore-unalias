@@ -10,14 +10,15 @@ Get-ChildItem: A parameter cannot be found that matches parameter name 'la'.
 This is a small tool for a small niche: people who move between Linux and Windows and want the
 familiar command names to behave the same in both. It gives those names back to the real programs,
 in your PowerShell profile, through a small GUI. That is a trade: PowerShell loses some of its own
-conveniences on those names. Read [Before you use it](#before-you-use-it) first.
+conveniences on those names, and Coreutils expands wildcards even inside quotes, so `rm '*'`
+deletes everything. Read [Before you use it](#before-you-use-it) first.
 
 ## Run it
 
 From Windows PowerShell 5.1 or PowerShell 7:
 
 ```powershell
-irm https://raw.githubusercontent.com/baso/powercore-unalias/main/powercore-unalias.ps1 | iex
+irm https://github.com/baso/powercore-unalias/releases/latest/download/powercore-unalias.ps1 | iex
 ```
 
 1. Pick a tab: **Windows PowerShell 5.1** or **PowerShell 7**. Each tab edits that shell's own
@@ -52,6 +53,10 @@ scripts, functions and modules, including those written by others for PowerShell
 - **Your own functions count as functions.** With **at the prompt only**, a helper in your profile
   such as `function clean { rm -rf build }` still gets `Remove-Item`, which does not know `-rf`.
   Write `rm.exe` inside it, or choose **everywhere**.
+- **Scripts don't see the variables these commands create.** With **at the prompt only**, scripts
+  reach the cmdlets through a stand-in function, so a variable created by name (`tee -Variable`,
+  `-OutVariable`, `-ErrorVariable`, `curl -SessionVariable` in 5.1) stays inside it. Scripts that
+  need one should use the full cmdlet name (`Tee-Object`, `Invoke-WebRequest`).
 - **Text instead of objects.** The programs return plain text and take their own options:
   `Get-Process | sort CPU` and `rm -Recurse` stop working. The cmdlets are still there under their
   full names (`Sort-Object`, `Remove-Item`). Accented characters can also come back garbled when
@@ -65,6 +70,7 @@ scripts, functions and modules, including those written by others for PowerShell
 - **Execution policy.** With `Restricted` or `AllSigned`, the profile is not loaded at all. The tab
   of that shell warns you and its **Fix** button runs `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser`
   in that shell.
+
 ## Why this project
 
 I was excited about [Coreutils for Windows](https://github.com/microsoft/coreutils). I installed
@@ -83,7 +89,8 @@ PowerShell resolves a name as **alias → function → cmdlet → program**, so 
 the program with the same name. The tool writes one block at the end of your profile that binds
 each chosen name to the exact program file, without relying on `PATH`. With **at the prompt only**,
 the binding is a *private* alias: only the prompt sees it, and everything else gets a function that
-calls the original cmdlet.
+runs the original cmdlet. Aliases that point to one of these names, such as `md` → `mkdir`, keep
+the PowerShell command.
 
 ```powershell
 # >>> powercore-unalias >>>
@@ -95,17 +102,24 @@ $__pcu = [ordered]@{
 # Prompt: only commands typed at the prompt run the programs; scripts, functions and modules
 # keep the PowerShell commands. Everywhere: they run the programs too.
 $__pcuMode = 'Prompt'
+# Prompt mode: scripts, functions and modules get a function that runs the original command.
+$__pcuProxy = 'begin { $__pcuArgs = $args; $__pcuStep = { & ''@CMD@'' @__pcuArgs }.GetSteppablePipeline($MyInvocation.CommandOrigin); $__pcuStep.Begin($MyInvocation.ExpectingInput) } process { if ($MyInvocation.ExpectingInput) { $__pcuStep.Process($_) } } end { $__pcuStep.End() }'
 foreach ($__pcuDir in $__pcu.Keys) {
     foreach ($__pcuName in $__pcu[$__pcuDir]) {
         $__pcuExe = Join-Path $__pcuDir "$__pcuName.exe"
         if (-not (Test-Path -LiteralPath $__pcuExe)) { continue }
+        $__pcuOld = Get-Alias -Name $__pcuName -ErrorAction SilentlyContinue
+        if ($__pcuOld -and $__pcuOld.Definition -eq $__pcuExe) { $__pcuOld = $null }
+        $__pcuFn = Get-Item "Function:$__pcuName" -ErrorAction SilentlyContinue
+        # Aliases of this name (md -> mkdir) keep the PowerShell command.
+        foreach ($__pcuAl in @(Get-Alias | Where-Object { $_.Definition -eq $__pcuName })) {
+            Remove-Item "Alias:$($__pcuAl.Name)" -Force -ErrorAction SilentlyContinue
+            if ($__pcuOld) { Set-Alias -Name $__pcuAl.Name -Value $__pcuOld.Definition -Scope Global }
+            elseif ($__pcuFn) { Set-Item "Function:global:$($__pcuAl.Name)" $__pcuFn.ScriptBlock }
+        }
         if ($__pcuMode -eq 'Prompt') {
-            # A private alias is seen only at the prompt; the rest gets a function that calls the cmdlet.
-            $__pcuOld = Get-Alias -Name $__pcuName -ErrorAction SilentlyContinue
-            if ($__pcuOld -and $__pcuOld.Definition -ne $__pcuExe) {
-                $__pcuCmd = $__pcuOld.Definition
-                Set-Item "Function:global:$__pcuName" ([scriptblock]::Create("if (`$MyInvocation.ExpectingInput) { `$input | $__pcuCmd @args } else { $__pcuCmd @args }"))
-            }
+            if ($__pcuOld) { Set-Item "Function:global:$__pcuName" ([scriptblock]::Create($__pcuProxy.Replace('@CMD@', $__pcuOld.Definition.Replace("'", "''")))) }
+            # A private alias is seen only at the prompt.
             Remove-Item "Alias:$__pcuName" -Force -ErrorAction SilentlyContinue
             Set-Alias -Name $__pcuName -Value $__pcuExe -Option Private
         }
@@ -117,15 +131,20 @@ foreach ($__pcuDir in $__pcu.Keys) {
 }
 # Windows PowerShell 5.1 sends piped text to native programs as ASCII: use UTF-8 instead.
 if ($PSVersionTable.PSEdition -eq 'Desktop') { $OutputEncoding = New-Object System.Text.UTF8Encoding($false) }
-Remove-Variable __pcu, __pcuMode, __pcuDir, __pcuName, __pcuExe, __pcuOld, __pcuCmd -ErrorAction SilentlyContinue
+Remove-Variable __pcu, __pcuMode, __pcuProxy, __pcuDir, __pcuName, __pcuExe, __pcuOld, __pcuFn, __pcuAl -ErrorAction SilentlyContinue
 # <<< powercore-unalias <<<
 ```
 
 The table at the top and the mode can be edited by hand: the tool reads them back without running
 the block. If you uninstall a program, the block skips its commands and PowerShell's own ones stay
-in place, so nothing breaks. The rest of the profile is left untouched, a backup
-is kept before every change (last 3), and you can always delete the block yourself.
+in place, so nothing breaks. The rest of the profile is left untouched, the original profile and
+the last 3 versions are kept as backups, and you can always delete the block yourself.
+
 ## Requirements
 
 - Windows 10/11
 - Windows PowerShell 5.1 and/or PowerShell 7+
+
+## License
+
+[MIT](LICENSE)
