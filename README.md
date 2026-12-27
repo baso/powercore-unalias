@@ -147,4 +147,4 @@ the last 3 versions are kept as backups, and you can always delete the block you
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). This is an independent project, not affiliated with or endorsed by Microsoft.
